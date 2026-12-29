@@ -1,0 +1,8 @@
+# Mesa 26.1.0 PanVK missing patch hunks for iOS QuartzCore Metal-on-Vulkan:
+# File: src/panfrost/vulkan/panvk_vX_physical_device.c
+#
+# Hunk 1 (in get_device_extensions, beside EXT_external_memory_host):
+#   +      .EXT_rasterization_order_attachment_access = true,
+#
+# Hunk 2 (in get_properties, beside maxMemoryAllocationSize / host pointer alignment):
+#   +      .minImportedHostPointerAlignment = 4096,

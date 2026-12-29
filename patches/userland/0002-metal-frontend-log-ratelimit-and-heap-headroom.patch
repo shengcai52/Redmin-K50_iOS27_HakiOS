@@ -1,0 +1,4 @@
+# MaliMetal NativeBridgeMetalFrontend.mm optimizations for iOS 27.2 on Mali-G610
+# 1. Rate-limit 'heap texture refused' diagnostic FFI + NSLog to first 2 occurrences.
+# 2. Allocate 1.5x page-aligned headroom for automatic MTLHeaps (<= 16 MiB) to absorb PanVK alignment/tiling overhead.
+# 3. Rate-limit 'no-copy buffer refused' read-only asset fallback log to first 2 occurrences.

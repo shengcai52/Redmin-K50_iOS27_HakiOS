@@ -1,0 +1,3 @@
+# inject_sb.c (iOS 27.2 Build 24B119) adjustments:
+# 1. Update prewarmOrbViewShaders expected address to 0x226749a6cUL so siri_orb=0 skips MPSImageGaussianBlur SIGABRT.
+# 2. Extend gpu_draws() to recognize HakiosMali610 + metal>=3 alongside HakiosGPU.

@@ -1,0 +1,35 @@
+# 严禁入库的闭源固件、系统镜像、Apple 资源与本地敏感文件
+*.img
+*.apfs
+*.apfs.gz
+*.ipsw
+*.bin
+*.dtb
+*.metallib
+*.dylib
+*.a
+*.o
+*.elf
+*.efi
+*.payload
+*.cpio
+*.pem
+*.key
+
+# 闭源 Mali CSF 固件头文件（必须由用户从个人设备 vendor 分区自行生成）
+**/hakios_mali_fw.h
+hakios_mali_fw.h
+
+# 构建目录与本地私有归档
+build/
+out/
+dist/
+backup/
+private-assets/
+*.bundle/
+HANDOFF.md
+HANDOFF_LOG.md
+pl_lk.log
+.DS_Store
+__pycache__/
+*.pyc
