@@ -22,7 +22,11 @@
 | LPDDR5 内存带宽 | 已打通 | 通过 MTK TF-A 官方安全 SMC（`0xc2000506` `MTK_SIP_DVFSRC_INIT` + `SW_REQ[15:12]=7`）锁定 **`6400 MT/s` (OPP 26)** |
 | Mali-G610 MC6 GPU | 已打通 | GPUEB 托管上电 + CSF MCU v1.1.0 + `mali_opp=0` 满血 **`880 / 852 MHz`**，6 个 Shader Core 全开（`0x130013`），L2 缓存全开 |
 | 全栈 Metal 渲染 | 已打通 | Apple Metal → `HakiosMetal.bundle` → `metal2vulkan` → Mesa 26.1.0 `PanVK` → `libdrm_darwin` → `HakiosMali610` → Mali-G610 MC6；桌面 Liquid Glass 毛玻璃正常渲染 |
-| 2K AMOLED 显示同步 | 已打通 | 修复 Mali fence / D-Cache / `fbReading` / `fb_inuse` / `SwapWait`、异步 DSI 刷屏流水线、L1 行缓冲 + 44% 源行复用 + 128-bit `memcpy` 与硬件 TE 锁相；`draw` 从 `36.4 ms` 压至 **`1.86–2.12 ms`**，零撕裂零闪烁 |
+| 2K AMOLED 显示同步 | 已打通 | 修复 Mali fence / D-Cache / `fbReading` / `fb_inuse` / `SwapWait`；实现 **MT6895 双管线 `OVL1_2L` 双缓冲翻页 + 异步 TE 提交线程（`mtk_flip=1`）**，`in the driver` 由 `14.82 ms` 降至 **`1.76–2.44 ms`**（提速 6.9×），`pre_idle=0 us`，桌面滑动峰值 **`38.1 FPS`**，零撕裂零闪烁，回返无锁归位 Buffer A |
+| AMOLED 硬件背光与息屏 | 已打通 | 反汇编原厂 `lk.img` 实锤三星 E4 `l11a` 面板采用 **MIPI DCS `0x51` LP Long Write (`0x02`) + 11-bit (`0..2047`)**；内核接入 `BL_DCS`（`backlight=2 bl_hs=0`，保持 `bb=0` 零软拷贝损耗），用户态升级 `libhakios-brightness.dylib`（`arm64e`）；控制中心/设置亮度滑条实时平滑调光，电源键实现真正 AMOLED 息屏与唤醒 |
+| 电池电量与充电监控 | 已打通 | MT6895 8-bit `DATA_PORT` SMBus I2C 只读轮询 `BQ28Z610 (i2c-7 0x55)` 9 项参数与 `MT6375 (i2c-5 0x34)` 充电状态，经 `HakiosBattery (IOPMPowerSource)` 上报；实测电量、电压、电流、温度、循环与满充容量精准吻合真机，拔插充电线 0.3 秒实时响应 |
+| USB MTU3 设备枚举 | 已打通 | 移植 MT6895 USB MTU3 CDC-ECM 驱动（`usb=2`，4 组 MMIO 基址与 `rubens.dts` 完全吻合）及无锁超时 `quiesce`；Windows 托盘成功枚举 `HakiOS phone`，回返干净断连并无缝交还 fastboot |
+| 双立体声扬声器出声 | 已打通 | 移植 MT6895 AFE DL1 32 KB Audio SRAM DMA（`SMC 0xc2000517`，全对齐 32-bit MMIO 读写避开 `dc zva` 异常）+ I2S3（`GPIO21/22/24 mode 1`）+ **双 NXP/Goodix TFA9874 (`REV=0x0c74`, `i2c-6 0x34/0x35`)** CoreAudio Sink 驱动（`sound=1`，含 `REV` 安全门卫与 `-12 dB` 上限）；真机铃声与锁屏音正常出声 |
 | 触控与按键 | 已打通 | MT6895 FocalTech 触控（含加锁 PMIF 桥接）与物理按键正常 |
 
 ---
@@ -42,6 +46,8 @@
 │       ├── bsd/dev/board/mtk_fts.c
 │       ├── bsd/dev/board/mtk_mali_probe.c
 │       ├── bsd/dev/board/hakios.mali610.c
+│       ├── bsd/dev/board/mtk_usb.c     # MT6895 USB MTU3 CDC-ECM 驱动与无锁断连
+│       ├── bsd/dev/board/mtk_speaker.c # MT6895 AFE DL1 SRAM + I2S3 + 双 TFA9874 (0x0c74) CoreAudio 驱动
 │       └── iokit/Kernel/hakios.mali610.cpp
 ├── patches/
 │   ├── xnu/
@@ -50,7 +56,8 @@
 │       ├── 0001-panvk-framebuffer-fetch-and-host-align.patch
 │       ├── 0002-metal-frontend-log-ratelimit-and-heap-headroom.patch
 │       ├── 0003-inject-sb-24b119-siri-orb-and-mali610.patch
-│       └── HakiosMetalPlugin.mm
+│       ├── HakiosMetalPlugin.mm
+│       └── inject_brightness.c         # iOS 27.2 原生硬件亮度滑条与息屏注入源码
 └── scripts/
     ├── gen_mali_fw_header.py           # 由本地 mali_csffw.bin 生成 hakios_mali_fw.h
     ├── stage_apple_metallibs.sh        # 从本地 iOS rootfs 拷贝缺失 .metallib 至 flashboot 树
@@ -66,12 +73,18 @@
 1. **`arm64` vs `arm64e` 系统进程静默拒载**：iOS 27.2 系统进程均为 `arm64e (cpusubtype=0x80000002, caps: PAC00)`，所有由系统进程加载的插件/动态库（`HakiosMetal`、`libvulkan_panfrost.dylib`）均须将 Mach-O offset 8 修改为 `0x80000002`，并在**改头之后**重新执行 `ldid -S` 签名（使用 `scripts/patch_arm64e_and_sign.py`）。
 2. **PanVK 缺失两处关键 hunk**：Mesa 26.1.0 合并补丁时易漏 `.EXT_rasterization_order_attachment_access = true`（缺少会导致 `QuartzCore` 编译 `luma_boost_lph` 触发 `FramebufferFetch` 报错致 `backboardd` 中止）与 `.minImportedHostPointerAlignment = 4096`。
 3. **裁剪版系统卷缺失 `.metallib` 的免重刷方案**：`RenderBox.framework/default.metallib`、`NanoUniverse.framework/*.metallib` 等在未加 `--metal` 裁剪时会缺失，导致 `SpringBoard` 或 `AegirPoster` 触发 `SIGABRT`。本方案通过 `HakiosMetalPlugin.mm` 对 `NSBundle` 做无侵入回退，从 `/hakios/lib/metallib/` 自动加载（注意不要放入 `RenderBox.framework/archive.metallib`，避免 `metal2vulkan` 拒绝 Apple 专有二进制缓存格式）。
-4. **2K Command Mode AMOLED 性能突破（`36.4 ms → 1.86 ms`）**：关闭 `HAKIOS_BACKLIGHT_SOFT` 18.4 MB 离屏二次拷贝（`backlight=0`），启用 `fb_filter=0` + 每线程 L1 行缓冲 + 44% 源行复用 + 128-bit 突发 `memcpy`；将 DSI 刷屏拆为写入前 `mt6895DisplayWaitIdle()` + 写入后异步 `DSI START`，并把软件 `armVSync()` 锁相到硬件 TE 边沿。
-5. **MT6895 硬件三件套安全提频**：
+4. **2K Command Mode AMOLED 双缓冲与硬件背光突破**：
+   - 双缓冲翻页（`mtk_flip=1`）：利用 `OVL1_2L` 双缓冲 + 后台异步 TE 提交线程，将 `in the driver` 由 `14.82 ms` 降至 `1.76–2.44 ms`（`pre_idle=0 us`，滑动峰值 `38.1 FPS`）；回返关抢占阶段由无锁 `mt6895DisplayQuiesce()` 将 `OVL1_2L` 归位至 Buffer A，避免 `XNULOADER` 日志画面定格。
+   - 原生硬件背光与息屏（`backlight=2 bl_hs=0`）：禁用 `HAKIOS_BACKLIGHT_SOFT` 18.4 MB 离屏拷贝，改用 MIPI DCS `0x51` LP Long Write (`0x02`) + 11-bit (`0..2047`) 直接调光；配套 `patches/userland/inject_brightness.c`（`arm64e` + `ldid -S`）拦截 `CBBrightnessControlAvailable -> YES`、`CFDictionary` 与 `BKDisplayBrightnessController`，打通亮度滑条与真正 AMOLED 息屏。
+5. **电池电量、USB MTU3 与双 TFA9874 (`0x0c74`) 扬声器排坑要点**：
+   - 电池/充电（`battery=1`）：电脑 USB 500 mA 下满血整机净电流为负，`BQ28Z610` 恒报 `DSG=1`，须以 `MT6375 (i2c-5 0x34)` 的 `0x34/0xe0` 作为外接电源与充电状态主判据。
+   - 双 TFA9874 扬声器（`sound=1`）：Redmi K50 板载芯片 `REV=0x0c74`（TFA9874，非 TFA9873 `0x0b73`），须按 `tfa9874_specific (0x0c74)` 与 `tfa9874_tfafieldnames.h` 配置（先 `TDME=0`、`REFCKSEL=0`，写完 TDM 几何与槽位后再 `TDME=1`，状态查 `0x11`）；同时必须将 `GPIO21/22/24` 切至 `mode 1` (`I2S3`)，且对 `ml_io_map_wcomb` 映射的 Audio SRAM 禁用 `bzero`/`memcpy`（改用 32-bit 对齐 `volatile` 访存，规避 ARM64 设备内存 `dc zva` 对齐异常）。
+   - 关抢占 `quiesce` 铁律：`loader_return()` 处于关抢占上下文，所有显示归位、背光恢复、USB 断连与扬声器静音必须纯寄存器无锁忙等并设超时上限。
+6. **MT6895 硬件三件套安全提频**：
    - GPU：`mali_opp=0` 交由原厂 GPUEB 固件自动调压提频至 880/852 MHz（严禁在 GPUEB 上电后再手动操作 SPM `MFG1..12`）；
    - CPU：`cpufreq_mhz=2850` 校验 MCUSYS CSRAM 魔数 `0x55aa55aa` 后纯查工厂 LUT 写 `PERF_STATE`，不触碰 PMIC；
    - LPDDR5：`dvfsrc=2 dvfsrc_dram=7` 调用 MTK TF-A 官方 SMC `MTK_SIP_DVFSRC_INIT` 锁定 6400 MT/s。
-6. **必须启用 `SCTLR_UCT_ENABLED` 与 `mali_low=0`**：前者消除 Mesa 读 `CTR_EL0` 的 `SIGILL`，后者避免踩踏 `0x50000000` UEFI FD 内存区。
+7. **必须启用 `SCTLR_UCT_ENABLED` 与 `mali_low=0`**：前者消除 Mesa 读 `CTR_EL0` 的 `SIGILL`，后者避免踩踏 `0x50000000` UEFI FD 内存区。
 
 ---
 

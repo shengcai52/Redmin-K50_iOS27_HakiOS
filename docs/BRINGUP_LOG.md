@@ -4,7 +4,6 @@
 
 ---
 
-### [2026-12-28 / SMP 2核60秒取证刷机] 变更与验证记录
 - 改动文件与范围：仅刷写分区 `boot_a`（镜像 `<WORK_ROOT>/rubens-hakios-ios27-dsu-smp2-diag.img`），本助手未改任何源码/脚本/镜像；已将 keys.img 备份至 `<WORK_ROOT>/backup/`；本次为零编译基于 `repack_ios27_dsu_keys` 重建 XNUP payload
 - 改动目的：放开单核限制做 60 秒 SMP（cpus=2）取证，观察次核启动（psci/secondary）及潜在 fault 线索
 - boot-args 变更：`cpus=1→cpus=2`、`loader_return_after=1800→60`、追加 `keep_words=psci,secondary,fault`；其余参数保持 `ufs=2 bootcpu=4 epoch=1798358616 launchd_unsecure_cache=1 gpu=0 wifi=0 touchscreen=1 buttons=0 mtk_keys=1 haptic=0 sound=0 cam=0 serial=3` 不变
@@ -204,7 +203,7 @@
 - 结论：`global_interface()` D-Cache 修复生效，用户态 `IOServiceOpen("HakiosMali610")` + `DEV_QUERY(0x40)` 实机读出全部 Mali-G610 MC6 硬件参数；下一阶段进入 Step 4.2 构建 `drm_darwin` / `libvulkan_panfrost.dylib` (PanVK) / `HakiosMetal.bundle` 并跑通硬件渲染第一帧
 
 ### [2026-12-29 / Stage 4.2 收官：全套 iOS arm64 Vulkan (PanVK) + Metal (HakiosMetal.bundle) 交叉编译完成] 构建记录
-- 产物位置（WSL）：`<HAKIOS_WORK>/gpu-userland/out/`
+- 产物位置（WSL）：`<HOME>/hakios-work/gpu-userland/out/`
   - `libvulkan_panfrost.dylib`（17 MB，Mesa 26.1.0 + `MaliMetal/mesa-patches/0001..0012` + `xaga` 真机 `libdrm_darwin.a` + `fix-weak-imports.py` 修复 6692 处弱导入 + `ldid -S`）
   - `vk_test`（50 KB，arm64 Mach-O，`ldid -S`）
   - `HakiosMetal.bundle/HakiosMetal`（23 MB，Rust 1.101.0 `aarch64-apple-ios` 交叉编译 `libnative_metal_bridge.a` + `NativeBridgeMetalFrontend.mm` + `HakiosMetalPlugin.mm` + `llvm-strip -x` + `ldid -S`，导出 `_native_bridge_metal_open`）
@@ -442,3 +441,165 @@
   - 打包 `flashboot-dsu-metal-release.apfs`（17,260,544 B）与 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-release.img`。
 - boot-args 变更：切换为干净正式版参数（`cpus=8 mali_gpu=1 mali_low=0 mali_gpuebpower=1 mali_opp=0 cpufreq_mhz=2850 dvfsrc=2 dvfsrc_dram=7 metal=3 camtl=1 siri_orb=0 arcturus_hud=0 fb_inuse=1 fb_queue=3 fb_fps=0 backlight=0 fb_filter=0 loader_return_after=1800`，359 B，尾 `\x00` 回环校验通过）。
 - 实机结果：v4 头校验全过（`len=67108864`、`magic=ANDROID!`、`hdrver=4`、`ksz=23680552` 占 22.58 MB / 64 MB、`khead=1F8B0800`），唯一 fastboot 设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.935s，exit 0）与 `reboot`（0.011s，exit 0）均成功；已重启进入干净正式版 30 分钟体验。
+
+
+### [2026-12-29 / 恢复原厂 Android 14（metal-release 体验后）] 变更与验证记录
+- 改动文件与范围：仅刷写分区 `boot_a`，使用原厂备份 `<WORK_ROOT>/backup/boot_a.img`（只读未改动）；未修改任何源码/脚本/镜像。
+- 改动目的：结束本轮正式版 `rubens-hakios-ios27-dsu-mali610-metal-release.img` 体验，返回原厂 Android 系统。
+- 实机结果：唯一 fastboot 设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（`1.991s Finished`，exit 0）与 `reboot`（`0.015s Finished`，exit 0）均成功；已重启返回 Android 14。
+
+
+### [2026-12-30 / Stage 6.1 MT6895 双管线 OVL1_2L 双缓冲翻页 + 异步 TE 提交线程（flip180）刷机] 变更与验证记录
+- 改动文件与范围：
+  - 内核 `~/hakios-work/xnu-12377-hakios/iokit/Kernel/MiniIOMobileFramebuffer.cpp`：新增 MT6895 双管线 `OVL1_2L`（`DISP0+0x04F40`/`DISP1+0x04F40` 及 `0x04F4C` MSB）双缓冲翻页与后台异步提交线程 `mt6895FlipMain()`（`mtk_flip=1` 默认开启；启动校验 `ovl0Pa == vinfo.v_physaddr` 并计算右半屏偏移 `right_off`，优先在 32-bit 物理空间分配 18.4 MB 连续 Write-Combining Buffer B 并做 8 字节对齐初始拷贝；图形模式下 `mt6895PrepareDrawBuffer()` 零等待切后台缓冲、`mt6895DisplayFlush()` 投递后立即返回，彻底剥离 `pre_idle` 与 `te` 阻塞，失败自动回退单缓冲）；5 秒 `mt6895` 统计追加 `flip=%u fl=%u dr=%u`；增量编译 `mach.development.bcm2837`（19,240,840 B，零警告零错误）；
+  - 复用 `flashboot-dsu-metal-release.apfs`（17,260,544 B），经 `pack_and_verify_boot_v4.py` 打包并校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip180.img`。
+- boot-args 变更：基于正式版参数新增 `mtk_flip=1 fb_fps=1 keep_words=MiniIOMobileFramebuffer,mt6895,fps,mali`，`loader_return_after=180`（3 分钟实测与自动回返读取帧率日志）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23681623` 占 22.58 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（`1.978s Finished`，exit 0）与 `reboot`（`0.015s Finished`，exit 0）均成功；已重启，等待实机观察流畅度及 3 分钟回返后的 `flip=1` / `fps:` 数据。
+
+
+### [2026-12-30 / Stage 6.2 修复双缓冲回返未归位 OVL1_2L 至 Buffer A 导致日志不可见（flip120）刷机] 变更与验证记录
+- 根因定位（`flip180` 实机复盘）：系统已正常进入 `Settings -> General -> About` 且画面完整无撕裂，但 `loader_return_after=180` 触发 `loader_return()` 时 `hakios_display_quiesce()` 仅调用高通路径 `gFlipping->flipQuiesce()`（`rubens` 上为 `NULL`），未将 MT6895 `OVL1_2L`（`0x14004F40` / `0x14404F40`）切回 LK 原始帧缓冲 Buffer A（`vinfo.v_physaddr`），导致 `XNULOADER` 绘制在 Buffer A 的回返日志不可见、屏幕定格在 Buffer B 画面。
+- 改动文件与范围：
+  - 内核 `~/hakios-work/xnu-12377-hakios/iokit/Kernel/MiniIOMobileFramebuffer.cpp`：新增无锁 `mt6895DisplayQuiesce()`（关抢占安全，不取任何 `IOLock`，纯寄存器忙等 `DSI0` 空闲并清 `0x1706C bit 16`，随后调用 `mt6895ProgramOvlAddr(gMtkFlipPA[0])` 将主/副管线 `OVL1_2L` 强制归位至 Buffer A），并接入 `hakios_display_quiesce()`；增量编译 `mach.development.bcm2837`（19,240,840 B，零警告零错误）；
+  - 打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip120.img`（`loader_return_after=120` 缩短至 2 分钟快返，其余参数与 `flip180` 一致）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23682055` 占 22.58 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待 2 分钟实机验证回返日志正常显示及双缓冲实测帧率。
+
+
+### [2026-12-30 / Stage 6.3 MT6895 AMOLED 原生硬件背光控制（MIPI DCS 0x51，flip-bl150）刷机] 变更与验证记录
+- 前轮验证（`flip120` 第 1 项双缓冲翻页大获全胜）：
+  - `mt6895DisplayQuiesce()` 完美将 OVL1_2L 归位至 Buffer A，完整打印全部回返日志；
+  - `mt6895 (... flip=1 fl=1152 dr=1): pre_idle=0 us, draw=2137..2430 us, te=7219..8233 us, kick=4 us`，`in the driver` 由 `14.82 ms` 骤降至 **`2.14–2.44 ms`**（提速 6.9×），`pre_idle` 清零至 `0 us`，滑动峰值帧率从 `33.1 FPS` 提升至 **`38.1 FPS`**（稳态 `34.4–38.1 FPS`，`fl=1152` 仅丢 1 帧）。
+- 改动文件与范围（推进第 2 项：AMOLED 原生硬件背光）：
+  - 内核 `~/hakios-work/xnu-12377-hakios/iokit/Kernel/MiniIOMobileFramebuffer.cpp`：新增 `hakios_mt6895_dsi_set_backlight(uint32_t raw, bool quiesce)` 与 `bl_hs` tunable（默认 `1` → HS Long Write `0x0A`），在 `gMtkDispLock` 互斥保护下（`quiesce=true` 无锁供 `loader_return` 调用）通过 `DSI0 CMDQ`（`0x17D00`/`0x17D04` + `0x17060=0x8002`）发送 3 字节 MIPI DCS `0x51`（12-bit 大端，匹配 `rubens.dts` `l11a_38_0a_0a_dsc_cmd` `max-hw-brightness=4095` 及 `pl_lk.log` 默认亮度 `1024`），并清 `0x1706C bit 16` 防止误触 OVL 像素流；
+  - 内核 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/backlight.c`：为 `mt6895` 在 `backlight!=0` 时自动启用 `BL_DCS` 硬件后端（`40..4095`，2 字节大端，`raw_restore=1024`），使 `hakios_backlight_soft()` 返回 `false`（零软背光拷贝、`bb=0` 零性能损耗），同时将 `dcs_start()`/`dcs_send()`/`hakios_backlight_quiesce()` 对接至 `hakios_mt6895_dsi_set_backlight()`；增量编译 `mach.development.bcm2837`（19,241,200 B，零警告零错误）；
+  - 打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl150.img`。
+- boot-args 变更：在 `flip120` 基础上将 `backlight=0` 切换为 `backlight=2 bl_hs=1`，`keep_words` 改为 `backlight,hakios-brightness,MiniIOMobileFramebuffer,mt6895,fps`，`loader_return_after=150`。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23682823` 占 22.59 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机测试控制中心亮度滑块、息屏/亮屏响应及 `bb=0` 零损耗确认。
+
+
+### [2026-12-30 / Stage 6.4 修正 l11a AMOLED 0x51 封包为原厂 LP 模式 (0x02) + 11-bit (0..2047) + 开启 bl_trace=1 定位滑条幅度（flip-bl2-120）刷机] 变更与验证记录
+- 根因定位（只读反汇编原厂 OS2.0.5.0 `lk.img` `lcm_setbacklight @ 0x5276c` 与 `DSI_set_cmdq_V3 @ 0x43520`）：
+  1. 原厂 `l11a_38_0a_0a_dsc_cmd` 面板的 `0x51` 亮度位宽为 **11-bit（`0..2047`，`ubfx w9, w19, #8, #3`，默认表 `0x03 0xFF`）** 而非 12-bit `0..4095`，此前 `raw_max=4095` 导致高字节溢出；
+  2. 原厂 LK Command Mode 下发 `0x51` 使用 **`config = 0x02`（LP Long Packet：`DSI_CMDQ0 = 0x00033902`、`DSI_CMDQ_SIZE = 0x00008002`）** 而非 HS `0x0A`。
+- 改动文件与范围：
+  - 内核 `~/hakios-work/xnu-12377-hakios/iokit/Kernel/MiniIOMobileFramebuffer.cpp`：将 `bl_hs` 默认改为 `0`（LP `0x02`），按原厂 `0x527a0`/`0x4356c` 严格限制 `raw <= 0x07FF`（`(raw >> 8) & 0x07`）并直接写入 `0x17060 = 0x00008002U`；
+  - 内核 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/backlight.c`：将 `mt6895` 范围修正为 `20..2047`（`raw_restore=1024`），在 `sysctl_level` 与 `dcs_send` 打印前 12–16 次亮度变更；增量编译 `mach.development.bcm2837`（19,241,232 B，零警告）；
+  - 打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl2-120.img`（追加 `bl_hs=0 bl_level=200 bl_trace=1`、`loader_return_after=120`，验证开机即调暗 + 控制中心/设置滑条 `CoreBrightness` 实际写入键与值）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23683020` 占 22.59 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机肉眼观察开机亮度变化与控制中心/设置滑条响应。
+
+
+### [2026-12-30 / Stage 6.5 升级 libhakios-brightness.dylib 打通 iOS 27.2 CBBrightnessControlAvailable 与 BKDisplayBrightnessController（flip-bl3-150）刷机] 变更与验证记录
+- 前轮验证（`flip-bl2-120` 硬件调光真机实锤打通 + 抓出滑条回弹根因）：
+  1. 用户亲眼确认开机进入 XNU/苹果 Logo 阶段出现明显亮度变化，实锤 LP `0x02` (`0x00033902`) + 11-bit (`0..2047`) DCS `0x51` 硬件驱动已完全控制三星 E4 AMOLED 面板；
+  2. `bl_trace=1` 日志实锤控制中心滑条回弹原因：`backboardd` 查询 `BrightnessSystem copy CBBrightnessControlAvailable` 未被原版 `libhakios-brightness.dylib` 拦截而返回 `NO`，导致 `BKDisplayBrightnessController` 拒绝设置亮度并不再调用 `setProperty:forKey:@"DisplayBrightness"`；且反查 iOS 27.2 `backboardd` 发现其 `DisplayBrightness` 传参可为含 `"Brightness"`/`"Commit"` 键的 `CFDictionary`。
+- 改动文件与范围（零内核改动，仅升级用户态 `libhakios-brightness.dylib`）：
+  - 独立工作副本 `~/hakios-work/ios27/brightness-build/inject_brightness.c`（未修改只读 `hakios-xnu-kernel`）：
+    1. 在 `BrightnessSystem`/`BrightnessSystemClient` Hook 中新增拦截 `CBBrightnessControlAvailable` 返回 `kCFBooleanTrue`、`DisplayInitialBrightness` 返回当前内核亮度，并增强 `to_kernel()` 同时支持 `CFNumber` 与 `CFDictionary`（提取 `Brightness`/`DisplayBrightness`/`BrightnessLevel`）；
+    2. 新增 `backboardd` 内部 `BKDisplayBrightnessController` 直接 Hook（严格 `types_of()` 签名校验）：`brightnessLevelControlAvailable` 返回 `1`、`brightnessLevel`/`systemDisplayBrightness` 返回 `hw.backlight.level / 1000.0f`、`setDisplayBrightness:permanently:` 与 `setBrightnessLevel:reason:options:` 实时写入 `hw.backlight.level` 并透传原方法；
+  - 编译为 `arm64e (0x80000002)` + `ldid -S` 签名（`69,872 B`），更新 `flashboot-dsu-metal3-arm64e-tree/lib/libhakios-brightness.dylib`，以卷名 `root` 重打包 `flashboot-dsu-metal-bl3.apfs`（17,260,544 B）与 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl3-150.img`。
+- boot-args 变更：在 `flip-bl2-120` 基础上将 `bl_level=200` 调整为 `bl_level=400`，`loader_return_after=150`（保留 `bl_trace=1` 核验所有 Hook 命中情况）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23685212` 占 22.59 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机测试控制中心与设置中的亮度滑条是否自由拖动、不再回弹且实时调光。
+
+
+### [2026-12-30 / Stage 6.6 MT6895 只读 BQ28Z610 电池电量与充电状态监控（flip-bl-bat150）刷机] 变更与验证记录
+- 前轮里程碑（`flip-bl3-150` 第 2 项 AMOLED 硬件背光彻底通关）：
+  - 用户真机确认控制中心/设置亮度滑条自由可调、实时平滑改变硬件亮度且电源键实现真正息屏与亮屏；
+  - `mt6895 (... th=4 flt=0 bb=0 flip=1 fl=1366 dr=0): pre_idle=0 us, draw=1783..1971 us`，零软背光拷贝、零丢帧，回返无锁恢复亮度 `1024`。
+- 改动文件与范围（推进第 3 项：电池电量与充电状态只读监控）：
+  - 核查 `rubens.dts` 与 `pl_lk.log` 实锤 Redmi K50 电量计为 **TI `BQ28Z610`**（`i2c@11d04000` / I2C7，从地址 `0x55`，时钟门控 `IMP_IIC_WRAP_S 0x11d07000` bit 4），充电/PMU 为 **`MT6375`**（`i2c@11280000` / I2C5，从地址 `0x34`，时钟门控 `IMP_IIC_WRAP_C 0x11282000` bit 0）；
+  - 内核 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/battery.c`：新增纯只读 MT6895 I2C 8-bit `DATA_PORT` SMBus 采样器与 `mt6895_battery_thread`（5 秒轮询，绝不触碰 PMIC 供电轨或充电限流，访问 MMIO 前严格检查/回读确认时钟门控开启），读取 BQ28Z610 的电压(`0x08`)、有符号电流(`0x0c`)、温度(`0x06`)、SOC(`0x2c`)、循环次数(`0x2a`)、满充/设计/剩余容量(`0x12`/`0x3c`/`0x10`) 与 `BatteryStatus(0x0a)`（DSG/FC 判定充电/放电/满电），同时只读观测 MT6375 `0x00`/`0x34`/`0xe0`，通过现有 `hakios_battery_report()` → `HakiosBattery (IOPMPowerSource)` 上报给 iOS 状态栏与设置；增量编译 `mach.development.bcm2837`（19,241,448 B，零警告零错误）；
+  - 复用 `flashboot-dsu-metal-bl3.apfs`，打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-bat150.img`。
+- boot-args 变更：在 `flip-bl3-150` 基础上追加 `battery=1`，将 `bl_level` 调至 `500` 并关闭 `bl_trace=1`，`keep_words=battery,HakiosBattery,backlight,mt6895`，`loader_return_after=150`。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23686707` 占 22.59 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机观察状态栏真实电量、插拔充电线闪电状态变化及回返采样日志。
+
+
+### [2026-12-30 / Stage 6.7 移植 MT6895 USB MTU3 CDC-ECM 有线网卡 (en0) + 加密电池读数打印（flip-bl-bat-usb150）刷机] 变更与验证记录
+- 前轮里程碑（`flip-bl-bat150` 第 3 项电池监控真机实锤点亮）：
+  - 右上角状态栏首次正常显示真实电池百分比 **`59%`** 与白色电量图标（代码无任何硬编码假值，未通过 BQ28Z610 I2C7 合法性校验时不调用 `hakios_battery_report()`，故 `59%` 为真实芯片读数）；
+  - 双缓冲与背光保持满血：`mt6895 (83 f, th=4 flt=0 bb=0 flip=1 fl=1057 dr=1): pre_idle=0 us, draw=1759 us`。
+- 改动文件与范围（推进第 4A 项：MT6895 USB MTU3 CDC-ECM 有线网络 + 电池明细核验）：
+  - 核查 `rubens.dts` 实锤 4 个 USB MMIO 基址与 `ref-hakios-xaga` 100% 一致：`usb0@11201000` (`MAC`)、`11203e00` (`IPPC`)、`usb-phy0@11e40000` (`PHY`)、`usb_dp_selector@10005600` (`DP_SEL`)；且同步查明双扬声器功放为 `i2c@11281000` `0x34`/`0x35` (`goodix,tfa9874`) + `mt6895-afe@1e100000`，留待下阶段推进；
+  - 内核新增 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_usb.c`（基于 `ref-hakios-xaga` `hakios.mt6895_usb.c` 移植，适配 `<sys/board/input.h>`/`<sys/board/net.h>`，stub 掉 `xaga` 专有回返符号，为 `hakios_mt6895_usb_quiesce()` 中的 `while (usb_thread_busy)` 增加 50 ms 超时防死锁），注册于 `bsd/conf/files`，接入 `bsd/dev/board/drivers.c`（`hakios_mt6895_usb_init()`，`usb=2` 挂载为 `en0`）与 `osfmk/arm64/loader_return.c`（`hakios_mt6895_usb_quiesce()` 回返干净断连以利 fastboot 重枚举）；
+  - 内核 `bsd/dev/board/battery.c`：将 `battery: mt6895` 读数日志频次从每 60 秒改为每 15 秒，便于在回返尾日志直接核验电压/电流/温度/充电状态与 `MT6375` 读数；增量编译 `mach.development.bcm2837`（19,260,464 B，零警告零错误）；
+  - 打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-bat-usb150.img`。
+- boot-args 变更：在 `flip-bl-bat150` 基础上追加 `usb=2`，`keep_words=usb:,battery:,backlight:,mt6895`，`loader_return_after=150`。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23696485` 占 22.60 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机观察电脑端 USB 设备枚举、`en0` 网卡注册及 `battery: mt6895` 明细核验。
+
+
+### [2026-12-30 / Stage 6.8 接入 MT6375 实时充电插拔识别 + 双 TFA9874 扬声器与 AFE 只读探测（flip-bl-chg-audro150）刷机] 变更与验证记录
+- 前轮验证（`flip-bl-bat-usb150` 三重实锤突破）：
+  1. **MT6895 USB MTU3 驱动一次点亮**：Windows 托盘直接识别出 `HakiOS phone`，且回返时 `usb: quiesced (dev ctl 0x90 power 0x64a0)` 干净断连无缝交还 fastboot（`Android Bootloader Interface`）；
+  2. **BQ28Z610 + MT6375 读数 100% 真实实锤**：`battery: mt6895 SOC=60% V=3965 mV I=-375 mA T=28.25 C stw=0x40 ext=0 st=2 cyc=953 full=4610/5500 mAh chg=1(0x72/0x4/0xc1)`（设计容量 5500 mAh、953 循环后 4610 mAh 精确吻合真机）；
+  3. **定位“插线未弹充电闪电”根因**：电脑 USB 500 mA 供电下满血整机净放电 `-375 mA`，故 `BQ28Z610` `stw=0x40 (DSG=1)`，但 `MT6375` 已明确报出 `chg_stat=0x04 (FAST_CHARGE)` 与 `chg_stat0=0xc1 (VBUS_RDY/PWR_RDY)`；此前未以 `MT6375` 为主判据导致 `ext=0`。
+- 改动文件与范围：
+  - 内核 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/battery.c`：
+    1. 以 `MT6375` `CHG_STAT (0x34)`（`ic_stat 1..7`）与 `CHG_STAT0 (0xe0 bit0)` 为主判据上报 `external` 与 `status`（`1=charging / 4=full / 2=discharging`），轮询提速至 2 秒且插拔状态变更立即打印；
+    2. 新增纯只读 `mt6895_audio_spk_probe_ro_once()`：检查 `i2c-6 (0x11281000)` 时钟门控并读取左右双扬声器功放 `TFA9874 (0x34/0x35)` 的 `rev`/`sys0`/`sta0`（16-bit 大端），同时只读检查音频电源域 `SPM+0x0e14`、`INFRA_PROT+0x0220` 与 `TOPCKGEN+0x90/0xa0`（绝不写任何未上电寄存器），为下轮扬声器出声摸底；增量编译 `mach.development.bcm2837`（19,260,584 B，零警告）；
+  - 打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-audro150.img`。
+- boot-args 变更：保持 `flip-bl-bat-usb150` 全部参数，将 `keep_words` 更新为 `battery:,audio_spk_ro:,usb:,mt6895`。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23697535` 占 22.60 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机测试插拔充电线闪电响应及读取 `audio_spk_ro:` 双功放与 AFE 现场数据。
+
+
+### [2026-12-30 / Stage 6.9 移植 MT6895 AFE DL1 SRAM DMA + I2S3 + 双 TFA9873/9874 立体声 CoreAudio 扬声器驱动（flip-bl-chg-spk150）刷机] 变更与验证记录
+- 前轮里程碑（`flip-bl-chg-audro150` 第 3 项电池电量与充电实时插拔识别全通）：
+  - 图 2 实锤 0.3 秒级精准插拔响应：插线时 `chg=1(0x72/0x4/0xc1) -> ext=1 st=1`，拔线 `t=213.8s usb: intr 0x1 suspend` 后 `t=214.1s` `chg=1(0x72/0/0) -> ext=0 st=2` 并立刻触发 `PMRD: kPMPowerSource = 1`；用户确认充电识别与状态栏反馈正常。
+- 改动文件与范围（推进第 4B 项：双立体声扬声器出声）：
+  - 逐项核实 `rubens.dts` 与 `ref-hakios-xaga` 的音频硬件拓扑 100% 一致：左右扬声器功放 `i2c-6 (0x11281000)` `0x34`/`0x35`、共用 `reset-gpio = 213 (0xd5)`、`spk-sw-gpio = 160 (0xa0)`、`I2S3` 引脚 `GPIO21/22/24 (mode 1)`、`AFE @ 0x1e100000` + `Audio SRAM @ 0x1e102000` + `SMC 0xc2000517`；
+  - 新增内核驱动 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_speaker.c`（2400 行，基于 `ref-hakios-xaga` 生产级 CoreAudio Sink 适配：去除 `KTZ8863A` 依赖，保留 `REV == 0x0b73` 铁血安全门卫防误写非匹配芯片、保留 `-12 dB` 安全上限与自动静音断电、新增关抢占无锁 `hakios_mt6895_speaker_quiesce()` 供 `loader_return` 调用、通过 `hakios_audio_set_sink()` 接管 `/dev/hakios-audio`）；
+  - 注册于 `bsd/conf/files`，接入 `drivers.c`（`hakios_mt6895_speaker_init()`，由 `sound=1` 控制）、`loader_return.c`（`hakios_mt6895_speaker_quiesce()`）与 `battery.c`（每 16 秒随电池日志输出 `audio_spk_ro:` 与 `spk:` 实时状态）；增量编译 `mach.development.bcm2837`（19,295,776 B，零警告零错误）；
+  - 打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-spk150.img`。
+- boot-args 变更：在 `flip-bl-chg-audro150` 基础上将 `sound=0` 切换为 `sound=1`，`keep_words=mtk_speaker:,spk:,audio_spk_ro:,audio-sink,battery:`，`loader_return_after=150`。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过（`len=67108864`、`ksz=23710513` 占 22.61 MB / 64 MB、`khead=1F8B`），唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a` 与 `reboot` 均成功；等待实机在 Settings -> Sounds & Haptics 试听铃声与锁屏音，并查看回返尾日志的 `spk:` / `audio_spk_ro:` 状态。
+
+
+### [2026-12-30 / Stage 6.10 补齐真机 TFA9874 (rev=0x0c74) 官方初始化与上电序列（flip-bl-chg-tfa74-150）刷机] 变更与验证记录
+- 前轮诊断（`flip-bl-chg-spk150` 实机回返屏日志实锤）：
+  - `audio_spk_ro: cg_c=0 L(ok=1 rev=0xc74 sys0=0x01 sta0=0x17) R(ok=1 rev=0xc74 sys0=0x01 sta0=0x17) aud_pd(ack=3 sram=0 prot=1 clk=1)`；
+  - `spk: L(ok=1 rev=0xc74 rc=19) R(ok=1 rev=0xc74 rc=19) init=0 reg=0 run=0 st=0/0 out=0 pk=0/0`；
+  - 证实 Redmi K50 (`rubens`) 左右双扬声器功放为真 **NXP/Goodix TFA9874 (`REV=0x0c74`)**（非 TFA9873 `0x0b73`），前轮 `REV == 0x0b73` 安全门卫成功拦截误写返回 `ENODEV (19)`；且音频电源域 `aud_pd(ack=3 sram=0 prot=1 clk=1)` 已就绪。
+- 改动文件与范围：
+  - 核对开源 Linux 内核 `tfa_init.c`（`tfa9874_specific` `case 0x0c74` V1.16）与 `tfa9874_tfafieldnames.h`，确认 TFA9874 与 TFA9873 的关键寄存器/位域差异：`TDME=0x2040`、`TDMSLOTS=0x2103`、`TDMSPKG=0x6163`、无 `SBSL`、时钟与功放就绪状态在 `STATUS_FLAGS1 (0x11)`（`CLKS=bit7 / SWS=bit13 / AMPS=bit14`）；
+  - 修改 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_speaker.c`：保留 `REV` 安全门卫（仅放行 `0x0b73` 或 `0x0c74`），新增 `0x0c74` 专属初始化分支（写入 `tfa9874_specific` 13 项寄存器 + 48 kHz 2ch 32-bit I2S 从机位域 + 左右声道 slot 0/1 映射 + 回读校验）、适配 `tfa_power_on_one_locked()` 的 TFA9874 无 DSP 上电与 `0x11` 轮询，并在 `spk:` 尾日志追加 `s1=%#x/%#x` 输出两颗功放的 `STATUS_FLAGS1`；
+  - 增量编译 `mach.development.bcm2837`（19,295,912 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-150.img`（`ksz=23711329 / 22.61 MB`）。
+- boot-args 变更：保持 `flip-bl-chg-spk150` 参数不变（`sound=1`、`loader_return_after=150`）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过，唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.920s，exit 0）与 `reboot`（0.010s，exit 0）均成功；等待实机在设置 -> 声音与触感试听铃声/锁屏音，并核验回返日志 `spk:` 中的 `rc=0`、`init=1`、`reg=1`、`out>0` 与 `s1` 状态。
+
+
+### [2026-12-30 / Stage 6.11 修复 Audio SRAM 上 bzero (dc zva) / memcpy 触发的 ARM64 设备内存对齐异常（flip-bl-chg-tfa74-fix-150）刷机] 变更与验证记录
+- 前轮验证与根因实锤（`flip-bl-chg-tfa74-150` 实机回返屏日志）：
+  1. **双 TFA9874 (`0x0c74`) 初始化 100% 一次通过**：`spk: L(ok=1 rev=0xc74 rc=0) R(ok=1 rev=0xc74 rc=0) init=1 reg=1`、`sys0=0x11`；
+  2. **首次触屏触发系统音效启动播音时命中 panic**：`Unaligned kernel data abort. at pc 0xfffffff007d65c24, lr 0xfffffff007681d70, esr 0x96000061, far 0xfffffff9334be040`；
+  3. 反汇编实锤：`pc 0xfffffff007d65c24` 为 `_bzero` 内的 `dc zva, x3`，调用者为 `mtk_speaker.c:715` 对 `ml_io_map_wcomb` 映射的 32 KB Audio SRAM (`0x1e102000`) 执行 `bzero`（此前的 `0x5a5a1234`/`0xa5a58765` 32 位读写测试已通过）；ARM64 架构禁止在 Device/wcomb 内存上执行 `dc zva`（必触发 `DFSC=0x21` 对齐异常）。
+- 改动文件与范围：
+  - 修改 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_speaker.c`：
+    1. 将 `afe_dl1_acquire_ring()` 中对 `i2c_afe_sram_va` 的 `bzero()` 替换为 32 位对齐 `volatile uint32_t *` 清零循环；
+    2. 将 `afe_dl1_ring_write_at()` 在 `is_sram == true` 路径的 `memcpy()` 替换为 32 位对齐 `volatile uint32_t *` 拷贝（含非 4 字节对齐回退与 `dsb sy`），彻底杜绝 `dc zva` 与非对齐 SIMD 访问；
+  - 增量编译 `mach.development.bcm2837`（19,295,912 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-fix-150.img`（`ksz=23711542 / 22.61 MB`）。
+- boot-args 变更：保持 `flip-bl-chg-tfa74-150` 参数不变（`sound=1`、`loader_return_after=150`）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过，唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.929s，exit 0）与 `reboot`（0.010s，exit 0）均成功；等待实机正常触控、试听锁屏音/铃声并验证不再触发 panic。
+
+
+### [2026-12-30 / Stage 6.12 打通 I2S3 GPIO21/22/24 Mode 1 复用 + 修正 TFA9874 TDME 锁存顺序与外部时钟选择（flip-bl-chg-tfa74-i2s-150）刷机] 变更与验证记录
+- 前轮验证（`flip-bl-chg-tfa74-fix-150` 实机回返屏日志）：
+  - 彻底消除 Audio SRAM `dc zva` panic，CoreAudio 全程稳定输出 `out=113213` 帧（~2.36 秒），`pk=5753/1438`，且双 TFA9874 `s1=0xe2c0/0xe2c0`（`AREFS=1, AMPS=1, SWS=1, CLKS=1, PLLS=1`）已上电就绪；
+  - 核查源码与 `rubens_live.dts` (`aud_gpio_i2s3_on`) 发现两处关键遗漏：
+    1. `mtk_speaker.c` 从未将 `GPIO 21 (I2S3_BCK)`、`GPIO 22 (I2S3_LRCK)`、`GPIO 24 (I2S3_DO)` 的 pinmux 设为 mode 1（仅只读打印）；
+    2. 核对官方 `tfa_dsp.c` 实锤：TFA9874 须先置 `TDME=0` 再写 TDM 帧几何与槽位，最后再置 `TDME=1` 锁存；且 `REFCKSEL (0x0420)` 须显式清 0 选择外部 BCK 时钟（`REFCKSEL=1` 为内部振荡器，会导致未收到真实 I2S BCK 也报 `CLKS=1`）。
+- 改动文件与范围：
+  - 修改 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_speaker.c`：
+    1. 新增 `mtk_gpio_get_mode()` / `mtk_gpio_set_mode()`，在 `afe_i2s3_clocks_on()` 中首次记录 `GPIO 21/22/24/160` 初始模式，并强制将 `GPIO 21/22/24` 切至 mode 1（`I2S3_BCK/LRCK/DO`）；
+    2. 调整 TFA9874 (`0x0c74`) 初始化顺序：先 `TDME=0`，显式置 `REFCKSEL=0`（外部时钟），完成全部 TDM 几何与左右槽位配置后再置 `TDME=1` 锁存；
+    3. 精简并扩展 `spk:` 尾日志，新增 `do=%u`（I2S3_DO 边沿翻转计数）、`stk=%u`（DMA 卡住计数）与 `g=%u%u%u%u`（GPIO 21/22/24/160 初始模式）。
+  - 增量编译 `mach.development.bcm2837`（19,296,200 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-i2s-150.img`（`ksz=23712065 / 22.61 MB`）。
+- boot-args 变更：保持 `flip-bl-chg-tfa74-fix-150` 参数不变（`sound=1`、`loader_return_after=150`）。
+- 实机结果：v4 头与 XNUP 尾 `\x00` 回环校验全过，唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.977s，exit 0）与 `reboot`（0.010s，exit 0）均成功；等待实机试听铃声/锁屏音，并观察回返尾日志 `spk:` 中的 `do=`、`stk=` 与 `g=` 读数。
+
+
+### [2026-12-30 / Stage 6.12 里程碑：Redmi K50 真机 iOS 27.2 双 TFA9874 (0x0c74) 立体声扬声器成功出声！] 验证记录
+- 实机验证镜像：`<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-i2s-150.img`
+- 实机回显读数与听音结果（零 panic，干净回返）：
+  - 用户实测 **设置 → 声音与触感 (Settings → Sounds & Haptics)** 试听铃声与锁屏音**已有声音输出**；
+  - `audio_spk_ro: cg_c=0 L(ok=1 rev=0xc74 sys0=0x11 sta0=0x17) R(ok=1 rev=0xc74 sys0=0x11 sta0=0x17) aud_pd(ack=3 sram=0 prot=1 clk=1)`；
+  - `spk: L(1/0xc74/0) R(1/0xc74/0) i=1 r=1 st=3/2 out=490230 pk=32768/7983 s1=0xe2c0/0xe2c0 do=210 stk=0 g=1110`；
+  - `i2s3_din[ca_sink_mid] 1868 samples in 1000 us: LRCK(22) hi=926 edges=96 | DO(24) hi=382 edges=210`；
+  - 回返时 `usb: quiesced (dev ctl 0x90 power 0x64a0)` 干净断连；用户已恢复原厂 Android 系统，准备同步 Stage 6.1–6.12 全套开源成果至 GitHub 仓库。
