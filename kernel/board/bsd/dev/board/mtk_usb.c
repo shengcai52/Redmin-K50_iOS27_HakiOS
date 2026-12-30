@@ -765,6 +765,64 @@ static const uint8_t usb_configuration[] = {
 	0x07, 0x05, 0x82, 0x02, 0x00, 0x02, 0x00,
 };
 
+/*
+ * USB CDC-NCM (usb=3): natively supported by Windows 11 inbox usbncm.inf, Linux cdc_ncm, and macOS.
+ * Uses IAD (0xEF/0x02/0x01) + PID+1 so Windows never collides with cached CDC-ECM state.
+ */
+static const struct usb_device_descriptor_local usb_device_descriptor_ncm = {
+	.bLength = 18,
+	.bDescriptorType = 0x01,
+	.bcdUSB = 0x0200,
+	.bDeviceClass = 0xef,           /* Miscellaneous (IAD) */
+	.bDeviceSubClass = 0x02,        /* Common Class */
+	.bDeviceProtocol = 0x01,        /* Interface Association Descriptor */
+	.bMaxPacketSize0 = USB_EP0_MAXPACKET_HS,
+	.idVendor = HAKIOS_USB_VID,
+	.idProduct = (uint16_t)(HAKIOS_USB_PID + 1u),
+	.bcdDevice = 0x0100,
+	.iManufacturer = 1,
+	.iProduct = 2,
+	.iSerialNumber = 3,
+	.bNumConfigurations = 1,
+};
+
+static const uint8_t usb_configuration_ncm[] = {
+	/* configuration descriptor (total 94 = 0x5e bytes) */
+	0x09, 0x02, 0x5e, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32,
+	/* Interface Association Descriptor: IF 0..1, CDC(0x02) / NCM(0x0d) / 0x00 */
+	0x08, 0x0b, 0x00, 0x02, 0x02, 0x0d, 0x00, 0x00,
+	/* interface 0: CDC NCM Control (02/0d/00), 1 interrupt endpoint */
+	0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x0d, 0x00, 0x00,
+	/* CDC Header Functional Descriptor (5B) */
+	0x05, 0x24, 0x00, 0x10, 0x01,
+	/* CDC Union Functional Descriptor: IF 0 -> IF 1 (5B) */
+	0x05, 0x24, 0x06, 0x00, 0x01,
+	/* CDC Ethernet Networking Functional Descriptor (13B, iMACAddress=6, MTU=1514) */
+	0x0d, 0x24, 0x0f, 0x06, 0x00, 0x00, 0x00, 0x00, 0xea, 0x05, 0x00, 0x00, 0x00,
+	/* CDC NCM Functional Descriptor (6B, bcdNcmVersion=0x0100, bmNetworkCapabilities=0x00) */
+	0x06, 0x24, 0x1a, 0x00, 0x01, 0x00,
+	/* EP1 IN Interrupt (7B, 16B MPS, bInterval=8) */
+	0x07, 0x05, 0x81, 0x03, 0x10, 0x00, 0x08,
+	/* interface 1 alt 0: CDC Data (0a/00/01 = NTB), 0 endpoints */
+	0x09, 0x04, 0x01, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00,
+	/* interface 1 alt 1: CDC Data (0a/00/01 = NTB), 2 bulk 512B endpoints */
+	0x09, 0x04, 0x01, 0x01, 0x02, 0x0a, 0x00, 0x01, 0x00,
+	0x07, 0x05, 0x02, 0x02, 0x00, 0x02, 0x00,
+	0x07, 0x05, 0x82, 0x02, 0x00, 0x02, 0x00,
+};
+_Static_assert(sizeof(usb_configuration_ncm) == 0x5eu, "usb_configuration_ncm length mismatch");
+
+#define REQ_NCM_GET_NTB_PARAMETERS      0x80
+#define REQ_NCM_GET_NTB_FORMAT          0x83
+#define REQ_NCM_SET_NTB_FORMAT          0x84
+#define REQ_NCM_GET_NTB_INPUT_SIZE      0x85
+#define REQ_NCM_SET_NTB_INPUT_SIZE      0x86
+#define EP2_NCM_MAX                     2048u
+
+static bool usb_ncm_mode;
+static uint32_t usb_ncm_in_size = EP2_NCM_MAX;
+static uint16_t usb_ncm_tx_seq;
+
 /* The strings. 0x0409 is English (United States), which every host accepts. */
 static const uint8_t usb_string_zero[] = {
 	0x04, 0x03, 0x09, 0x04,
@@ -1021,6 +1079,30 @@ ep0_send(const void *data, uint32_t available, uint16_t wLength)
 	}
 }
 
+static bool
+ep0_recv_out(uint8_t *dst, uint32_t expected)
+{
+	for (unsigned tries = 0; tries < 1000u; tries++) {
+		uint32_t intr = mac_rd(U3D_COMMON_USB_INTR);
+		uint32_t epi = mac_rd(U3D_EPISR);
+		uint32_t csr = mac_rd(U3D_EP0CSR);
+		if ((intr & (RESET_INTR | DISCONN_INTR)) != 0u || (epi & SETUPENDISR) != 0u) {
+			return false;
+		}
+		if ((csr & EP0_RXPKTRDY) != 0u) {
+			uint32_t cnt = mac_rd(U3D_RXCOUNT0);
+			uint32_t take = cnt < expected ? cnt : expected;
+			if (take != 0u) {
+				ep0_read_fifo(dst, take);
+			}
+			mac_wr(U3D_EP0CSR, (csr & EP0_W1C_BITS) | EP0_RXPKTRDY | EP0_DATAEND);
+			return cnt >= expected;
+		}
+		delay(50);
+	}
+	return false;
+}
+
 static void
 handle_get_descriptor(const struct usb_setup *setup)
 {
@@ -1030,11 +1112,19 @@ handle_get_descriptor(const struct usb_setup *setup)
 
 	switch (kind) {
 	case DESC_DEVICE:
-		sent = ep0_send(&usb_device_descriptor, sizeof(usb_device_descriptor), setup->length);
+		if (usb_ncm_mode) {
+			sent = ep0_send(&usb_device_descriptor_ncm, sizeof(usb_device_descriptor_ncm), setup->length);
+		} else {
+			sent = ep0_send(&usb_device_descriptor, sizeof(usb_device_descriptor), setup->length);
+		}
 		break;
 
 	case DESC_CONFIGURATION:
-		sent = ep0_send(usb_configuration, sizeof(usb_configuration), setup->length);
+		if (usb_ncm_mode) {
+			sent = ep0_send(usb_configuration_ncm, sizeof(usb_configuration_ncm), setup->length);
+		} else {
+			sent = ep0_send(usb_configuration, sizeof(usb_configuration), setup->length);
+		}
 		break;
 
 	case DESC_STRING:
@@ -1228,6 +1318,66 @@ handle_setup(const struct usb_setup *setup)
 	 * some hosts give up on the function. wLength of zero is a status stage; one with data
 	 * still owes the device a read of the OUT packet before the handshake.
 	 */
+	if (type == REQ_TYPE_CLASS && usb_ncm_mode) {
+		if ((setup->request_type & 0x80u) != 0u) {
+			if (setup->request == REQ_NCM_GET_NTB_PARAMETERS) {
+				static const uint8_t ncm_params[28] = {
+					0x1c, 0x00,             /* wLength = 28 */
+					0x01, 0x00,             /* bmNtbFormatsSupported = NTB-16 */
+					0x00, 0x08, 0x00, 0x00, /* dwNtbInMaxSize = 2048 */
+					0x04, 0x00,             /* wNdpInDivisor = 4 */
+					0x00, 0x00,             /* wNdpInPayloadRemainder = 0 */
+					0x04, 0x00,             /* wNdpInAlignment = 4 */
+					0x00, 0x00,             /* wPadding1 = 0 */
+					0x00, 0x08, 0x00, 0x00, /* dwNtbOutMaxSize = 2048 */
+					0x04, 0x00,             /* wNdpOutDivisor = 4 */
+					0x00, 0x00,             /* wNdpOutPayloadRemainder = 0 */
+					0x04, 0x00,             /* wNdpOutAlignment = 4 */
+					0x00, 0x00,             /* wNdpOutMaxDatagrams = 0 (unlimited) */
+				};
+				(void)ep0_send(ncm_params, sizeof(ncm_params), setup->length);
+				return;
+			}
+			if (setup->request == REQ_NCM_GET_NTB_FORMAT) {
+				static const uint8_t fmt[2] = { 0x00, 0x00 }; /* NTB-16 */
+				(void)ep0_send(fmt, sizeof(fmt), setup->length);
+				return;
+			}
+			if (setup->request == REQ_NCM_GET_NTB_INPUT_SIZE) {
+				uint8_t sz[4] = {
+					(uint8_t)(usb_ncm_in_size & 0xffu),
+					(uint8_t)((usb_ncm_in_size >> 8) & 0xffu),
+					(uint8_t)((usb_ncm_in_size >> 16) & 0xffu),
+					(uint8_t)((usb_ncm_in_size >> 24) & 0xffu),
+				};
+				(void)ep0_send(sz, sizeof(sz), setup->length);
+				return;
+			}
+		} else if (setup->request == REQ_NCM_SET_NTB_INPUT_SIZE && setup->length == 4u) {
+			uint8_t sz[4] = { 0, 0, 0, 0 };
+			if (ep0_recv_out(sz, 4u)) {
+				uint32_t v = (uint32_t)sz[0] | ((uint32_t)sz[1] << 8) |
+				    ((uint32_t)sz[2] << 16) | ((uint32_t)sz[3] << 24);
+				if (v >= 2048u && v <= EP2_NCM_MAX) {
+					usb_ncm_in_size = v;
+				} else {
+					usb_ncm_in_size = EP2_NCM_MAX;
+				}
+				printf("usb: ncm set_ntb_input_size=%u (clamped=%u)\n", v, usb_ncm_in_size);
+				return;
+			}
+			ep0_stall(false);
+			return;
+		} else if (setup->request == REQ_NCM_SET_NTB_FORMAT && setup->length == 0u) {
+			if (setup->value == 0u) {
+				ep0_status();
+			} else {
+				ep0_stall(true);
+			}
+			return;
+		}
+	}
+
 	if (type == REQ_TYPE_CLASS && setup->length == 0) {
 		/*
 		 * Trial803: SET_ETHERNET_PACKET_FILTER is the one the host actually waits on -- the
@@ -1653,10 +1803,10 @@ static bool ep2_ready;
 
 /* Trial802: the data path's buffers and counters, declared here because ep2_disable() clears them. */
 #define EP2_FRAME_MAX   1514u   /* the largest Ethernet frame, as in HAKIOS_NET_FRAME_MAX */
-static uint8_t ep2_rx_frame[EP2_FRAME_MAX];
+static uint8_t ep2_rx_frame[EP2_NCM_MAX];
 static uint32_t ep2_rx_len;
 static bool ep2_rx_overflow;
-static uint8_t ep2_tx_frame[EP2_FRAME_MAX];
+static uint8_t ep2_tx_frame[EP2_NCM_MAX];
 static uint32_t ep2_tx_len;
 static uint32_t ep2_tx_off;
 static bool ep2_tx_active;
@@ -2409,10 +2559,11 @@ ep2_out_service(void)
 			break;
 		}
 
+		uint32_t rx_limit = usb_ncm_mode ? EP2_NCM_MAX : EP2_FRAME_MAX;
 		take = count;
-		if (ep2_rx_len + take > EP2_FRAME_MAX) {
+		if (ep2_rx_len + take > rx_limit) {
 			if (!ep2_rx_overflow) {
-				printf("usb: ep2 out frame over %u bytes; dropping\n", EP2_FRAME_MAX);
+				printf("usb: ep2 out frame over %u bytes; dropping\n", rx_limit);
 			}
 			ep2_rx_overflow = true;
 			take = 0;
@@ -2426,15 +2577,55 @@ ep2_out_service(void)
 		mac_wr(U3D_RX2CSR0, (csr & EP_RX_CSR_KEEP) | EP_RXPKTRDY);
 		mac_wr(U3D_EPISR, EP_ISR_RX(2));
 
-		if (count < EP2_MPS) {
+		bool rx_done = (count < EP2_MPS);
+		if (!rx_done && usb_ncm_mode && !ep2_rx_overflow && ep2_rx_len >= 12u) {
+			uint32_t nth_blk = (uint32_t)ep2_rx_frame[8] | ((uint32_t)ep2_rx_frame[9] << 8);
+			if ((nth_blk >= 12u && ep2_rx_len >= nth_blk) || ep2_rx_len >= EP2_NCM_MAX) {
+				rx_done = true;
+			}
+		}
+		if (rx_done) {
 			if (ep2_rx_overflow) {
 				ep2_rx_overflow = false;
+			} else if (usb_ncm_mode && ep2_rx_len >= 12u && ecm_link_up) {
+				uint32_t sig = (uint32_t)ep2_rx_frame[0] | ((uint32_t)ep2_rx_frame[1] << 8) |
+				    ((uint32_t)ep2_rx_frame[2] << 16) | ((uint32_t)ep2_rx_frame[3] << 24);
+				uint32_t blk = (uint32_t)ep2_rx_frame[8] | ((uint32_t)ep2_rx_frame[9] << 8);
+				uint32_t ndp = (uint32_t)ep2_rx_frame[10] | ((uint32_t)ep2_rx_frame[11] << 8);
+				if (sig == 0x484d434eu) { /* "NCMH" */
+					if (blk == 0u || blk > ep2_rx_len) {
+						blk = ep2_rx_len;
+					}
+					for (unsigned hops = 0; hops < 16u && ndp >= 12u && ndp + 12u <= blk; hops++) {
+						uint32_t nsig = (uint32_t)ep2_rx_frame[ndp] | ((uint32_t)ep2_rx_frame[ndp + 1u] << 8) |
+						    ((uint32_t)ep2_rx_frame[ndp + 2u] << 16) | ((uint32_t)ep2_rx_frame[ndp + 3u] << 24);
+						uint32_t nlen = (uint32_t)ep2_rx_frame[ndp + 4u] | ((uint32_t)ep2_rx_frame[ndp + 5u] << 8);
+						uint32_t next = (uint32_t)ep2_rx_frame[ndp + 6u] | ((uint32_t)ep2_rx_frame[ndp + 7u] << 8);
+						if (nsig != 0x304d434eu && nsig != 0x314d434eu) {
+							break;
+						}
+						uint32_t end = ndp + nlen;
+						if (end > blk) {
+							end = blk;
+						}
+						for (uint32_t off = ndp + 8u; off + 4u <= end; off += 4u) {
+							uint32_t di = (uint32_t)ep2_rx_frame[off] | ((uint32_t)ep2_rx_frame[off + 1u] << 8);
+							uint32_t dl = (uint32_t)ep2_rx_frame[off + 2u] | ((uint32_t)ep2_rx_frame[off + 3u] << 8);
+							if (di == 0u && dl == 0u) {
+								break;
+							}
+							if (dl >= 14u && dl <= EP2_FRAME_MAX && di + dl <= blk) {
+								hakios_net_input_unit(HAKIOS_ECM_UNIT, ep2_rx_frame + di, dl);
+								ecm_in_count++;
+							}
+						}
+						if (next == 0u) {
+							break;
+						}
+						ndp = next;
+					}
+				}
 			} else if (ep2_rx_len != 0u) {
-				/*
-				 * Trial804: a whole frame -- hand it to the network stack, which copies it.
-				 * The loopback that Trial802 used lives on behind the ecm_loopback switch so
-				 * the data path can still be checked without an ifnet in the way.
-				 */
 				if (ecm_loopback) {
 					if (ep2_rx_len <= sizeof(ep2_tx_frame) && !ep2_tx_active) {
 						for (uint32_t i = 0; i < ep2_rx_len; i++) {
@@ -2470,7 +2661,30 @@ ep2_in_service(void)
 		 */
 		uint32_t queued = 0;
 
-		if (ecm_tx_pop(ep2_tx_frame, &queued)) {
+		if (usb_ncm_mode) {
+			if (ecm_tx_pop(ep2_tx_frame + 28u, &queued) && queued >= 14u && queued <= EP2_FRAME_MAX) {
+				uint16_t seq = usb_ncm_tx_seq++;
+				uint16_t total = (uint16_t)(28u + queued);
+				/* NTH16 (12 bytes @ 0) */
+				ep2_tx_frame[0] = 'N'; ep2_tx_frame[1] = 'C'; ep2_tx_frame[2] = 'M'; ep2_tx_frame[3] = 'H';
+				ep2_tx_frame[4] = 12u; ep2_tx_frame[5] = 0u;
+				ep2_tx_frame[6] = (uint8_t)(seq & 0xffu); ep2_tx_frame[7] = (uint8_t)(seq >> 8);
+				ep2_tx_frame[8] = (uint8_t)(total & 0xffu); ep2_tx_frame[9] = (uint8_t)(total >> 8);
+				ep2_tx_frame[10] = 12u; ep2_tx_frame[11] = 0u;
+				/* NDP16 (16 bytes @ 12: header 8B + 1 datagram 4B + null terminator 4B) */
+				ep2_tx_frame[12] = 'N'; ep2_tx_frame[13] = 'C'; ep2_tx_frame[14] = 'M'; ep2_tx_frame[15] = '0';
+				ep2_tx_frame[16] = 16u; ep2_tx_frame[17] = 0u;
+				ep2_tx_frame[18] = 0u;  ep2_tx_frame[19] = 0u;
+				ep2_tx_frame[20] = 28u; ep2_tx_frame[21] = 0u;
+				ep2_tx_frame[22] = (uint8_t)(queued & 0xffu); ep2_tx_frame[23] = (uint8_t)(queued >> 8);
+				ep2_tx_frame[24] = 0u;  ep2_tx_frame[25] = 0u;
+				ep2_tx_frame[26] = 0u;  ep2_tx_frame[27] = 0u;
+				ep2_tx_len = total;
+				ep2_tx_off = 0;
+				ep2_tx_active = true;
+				ep2_tx_zlp = ((total % EP2_MPS) == 0u) && ((uint32_t)total < usb_ncm_in_size);
+			}
+		} else if (ecm_tx_pop(ep2_tx_frame, &queued)) {
 			ep2_tx_len = queued;
 			ep2_tx_off = 0;
 			ep2_tx_active = true;
@@ -2541,10 +2755,13 @@ ep2_in_service(void)
 #define EP1_MPS         16u
 #define EP1_NOTIFY_MAX  16u
 
+#define EP1_QUEUE_DEPTH 4u
 static bool ep1_ready;
-static uint8_t ep1_msg[EP1_NOTIFY_MAX];
-static uint32_t ep1_len;
-static bool ep1_pending;
+static uint8_t ep1_q[EP1_QUEUE_DEPTH][EP1_NOTIFY_MAX];
+static uint32_t ep1_q_len[EP1_QUEUE_DEPTH];
+static uint32_t ep1_q_head;
+static uint32_t ep1_q_tail;
+static uint32_t ep1_tx_count;
 
 static void
 ep1_disable(void)
@@ -2553,8 +2770,8 @@ ep1_disable(void)
 		return;
 	}
 	ep1_ready = false;
-	ep1_pending = false;
-	ep1_len = 0;
+	ep1_q_head = 0;
+	ep1_q_tail = 0;
 
 	mac_wr(U3D_EPIECR, EP_ISR_TX(1));
 	mac_wr(U3D_TX1CSR0, 0u);
@@ -2610,8 +2827,8 @@ usb_full_reset_state(void)
 	usb_configured = false;
 	usb_address = 0;
 	usb_ecm_filter = ECM_FILTER_DIRECTED | ECM_FILTER_BROADCAST;
-	ep1_pending = false;
-	ep1_len = 0;
+	ep1_q_head = 0;
+	ep1_q_tail = 0;
 
 	{
 		uint32_t conf = mac_rd(U3D_DEVICE_CONF) & ~DEV_ADDR_MSK;
@@ -2634,18 +2851,22 @@ usb_full_reset_state(void)
 	ep0_configure();
 }
 
-/* Queue one notification. The message stays until the hardware has taken it. */
+/* Queue one notification into the 4-slot FIFO so SPEED_CHANGE and NETWORK_CONNECTION both go out. */
 static void
 ep1_notify(const uint8_t *data, uint32_t length)
 {
 	if (!ep1_ready || length > EP1_MPS) {
 		return;
 	}
-	for (uint32_t i = 0; i < length; i++) {
-		ep1_msg[i] = data[i];
+	if ((ep1_q_head - ep1_q_tail) >= EP1_QUEUE_DEPTH) {
+		ep1_q_tail++;
 	}
-	ep1_len = length;
-	ep1_pending = true;
+	uint32_t slot = ep1_q_head % EP1_QUEUE_DEPTH;
+	for (uint32_t i = 0; i < length; i++) {
+		ep1_q[slot][i] = data[i];
+	}
+	ep1_q_len[slot] = length;
+	ep1_q_head++;
 }
 
 static void
@@ -2658,20 +2879,12 @@ ep1_service(void)
 		return;
 	}
 
-	/*
-	 * Trial804b: acknowledge EP1's completion whether or not a message is waiting.
-	 *
-	 * The log shows EPISR bit 1 standing from 20.5 s to the end of the run and never being
-	 * written back, because the acknowledge lived after the "is anything pending" test and
-	 * only one notification was ever queued. A completion nobody clears is exactly the state
-	 * that kept EP0 from working in Trial799.
-	 */
 	epi = mac_rd(U3D_EPISR);
 	if ((epi & EP_ISR_TX(1)) != 0u) {
 		mac_wr(U3D_EPISR, EP_ISR_TX(1));
 	}
 
-	if (!ep1_pending) {
+	if (ep1_q_head == ep1_q_tail) {
 		return;
 	}
 	csr = mac_rd(U3D_TX1CSR0);
@@ -2679,15 +2892,16 @@ ep1_service(void)
 		return;         /* the previous notification has not gone yet */
 	}
 
-	/* the standard CDC notifications: 8-byte header with the bitmap or the two rates */
+	uint32_t slot = ep1_q_tail % EP1_QUEUE_DEPTH;
+	uint32_t len = ep1_q_len[slot];
 	{
 		vm_offset_t fifo = usb_mac + U3D_FIFO1;
 
-		for (uint32_t i = 0; i < ep1_len; i += 4u) {
+		for (uint32_t i = 0; i < len; i += 4u) {
 			uint32_t word = 0;
 
-			for (uint32_t b = 0; b < 4u && i + b < ep1_len; b++) {
-				word |= (uint32_t)ep1_msg[i + b] << (8 * b);
+			for (uint32_t b = 0; b < 4u && i + b < len; b++) {
+				word |= (uint32_t)ep1_q[slot][i + b] << (8 * b);
 			}
 			*(volatile uint32_t *)fifo = word;
 		}
@@ -2696,7 +2910,8 @@ ep1_service(void)
 
 	mac_wr(U3D_EPISR, EP_ISR_TX(1));
 	mac_wr(U3D_TX1CSR0, (csr & EP_TX_CSR_KEEP) | EP_TXPKTRDY);
-	ep1_pending = false;
+	ep1_q_tail++;
+	ep1_tx_count++;
 }
 
 /* NETWORK_CONNECTION: a1 00 <connected> 00 00 00 00 00 */
@@ -2788,9 +3003,9 @@ ep2_enable(void)
 	ecm_attach();
 	ecm_set_link(true);
 
-	/* Trial803: the host learns the link is up from EP1, not from the bulk endpoints */
-	ep1_report_link(true);
+	/* Windows UsbNcm requires SPEED_CHANGE first, then NETWORK_CONNECTION(1) to go Connected+Up! */
 	ep1_report_speed(480000000u, 480000000u);
+	ep1_report_link(true);
 
 	printf("usb: ep2 enabled; "
 	    "tx2 %#x/%#x/%#x rx2 %#x/%#x/%#x epier %#x ep_rst %#x\n",
@@ -4017,9 +4232,11 @@ hakios_mt6895_usb_init(void)
 	int which = 0;
 	thread_t thread = THREAD_NULL;
 
-	if (!PE_parse_boot_argn("usb", &which, sizeof(which)) || which != 2) {
+	if (!PE_parse_boot_argn("usb", &which, sizeof(which)) || (which != 2 && which != 3)) {
 		return;
 	}
+	usb_ncm_mode = (which == 3);
+	printf("usb: mt6895 mode=%s (usb=%d)\n", usb_ncm_mode ? "CDC-NCM" : "CDC-ECM", which);
 
 	usb_mac = ml_io_map(USB_MAC_PHYS, USB_MAC_SIZE);
 	usb_ippc = ml_io_map(USB_IPPC_PHYS, USB_IPPC_SIZE);
@@ -4051,11 +4268,11 @@ cdc_ctrl_sysctl SYSCTL_HANDLER_ARGS
 	}
 	char buf[384];
 	snprintf(buf, sizeof(buf),
-	    "cdc_ctrl: mode=CDC-ECM cfg=%d setups=%u desc=%u "
+	    "cdc_ctrl: mode=%s cfg=%d setups=%u desc=%u "
 	    "ep2(rx=%u tx=%u zlp=%u passes=%llu rx_seen=%llu) "
 	    "usb_ro(mapped=%d speed=%u addr=%u opstate=0x%x vbus=%u) "
 	    "hotplug(state=%u retries=%u) ro=1",
-	    (int)usb_configured, usb_setups, usb_descriptors,
+	    usb_ncm_mode ? "CDC-NCM" : "CDC-ECM", (int)usb_configured, usb_setups, usb_descriptors,
 	    ep2_rx_packets, ep2_tx_packets, ep2_zlp_count,
 	    (unsigned long long)gUsbPasses, (unsigned long long)gUsbRxSeen,
 	    (int)hw_mapped, (unsigned)SSUSB_DEV_SPEED(dev_conf),

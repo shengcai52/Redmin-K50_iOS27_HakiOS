@@ -603,3 +603,63 @@
   - `spk: L(1/0xc74/0) R(1/0xc74/0) i=1 r=1 st=3/2 out=490230 pk=32768/7983 s1=0xe2c0/0xe2c0 do=210 stk=0 g=1110`；
   - `i2s3_din[ca_sink_mid] 1868 samples in 1000 us: LRCK(22) hi=926 edges=96 | DO(24) hi=382 edges=210`；
   - 回返时 `usb: quiesced (dev ctl 0x90 power 0x64a0)` 干净断连；用户已恢复原厂 Android 系统，准备同步 Stage 6.1–6.12 全套开源成果至 GitHub 仓库。
+
+
+### [2026-12-30 / Stage 6.13 新增 Windows 11 原生免驱 USB CDC-NCM 有线网卡驱动（usb=3，flip-bl-chg-tfa74-ncm-150）刷机] 变更与验证记录
+- 改动文件与范围（推进第 2 项高优先目标：Windows 11 原生免驱 USB 有线网络）：
+  - 修改 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_usb.c`：
+    1. 保留 `usb=2` 原有 CDC-ECM 逻辑不变，新增 **`usb=3` CDC-NCM 模式**（`usb_ncm_mode`）：提供 IAD 设备描述符（`0xEF/0x02/0x01`, `PID+1` 避免与 Windows 缓存的 ECM 驱动状态冲突）与完整 94 字节 NCM 配置描述符（`0x5E` 字节，含 IAD、`02/0D/00` 控制接口、CDC Header/Union/Ethernet/NCM 功能描述符与 `0A/00/01` NTB 数据接口）；
+    2. 新增 MTU3 EP0 OUT 数据阶段读取辅助 `ep0_recv_out()`，完整实现 CDC-NCM 类请求：`GET_NTB_PARAMETERS (0x80)`、`GET_NTB_FORMAT (0x83)`、`SET_NTB_FORMAT (0x84)`、`GET_NTB_INPUT_SIZE (0x85)`、`SET_NTB_INPUT_SIZE (0x86)` 与 `SET_ETHERNET_PACKET_FILTER (0x43)`；
+    3. 扩充 EP2 缓冲区至 `2048 B`（`EP2_NCM_MAX`），在 `ep2_in_service()` 实现 NTB-16（`NTH16` + `NDP16` + 4 字节对齐以太网帧 + 规范 ZLP）封包发送，在 `ep2_out_service()` 实现 NTB-16（`NCMH`/`NCM0` 链式 NDP 多报文）解包并直送 `hakios_net_input_unit()`。
+  - 增量编译 `mach.development.bcm2837`（19,296,416 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-ncm-150.img`（`ksz=23712709 / 22.61 MB`）。
+- boot-args 变更：在 `flip-bl-chg-tfa74-i2s-150` 基础上将 `usb=2` 切换为 **`usb=3`**，`keep_words=usb:,spk:,battery:`，`loader_return_after=150`。
+- 实机结果：经 `adb reboot bootloader` 切入 fastboot，v4 头与 XNUP 尾 `\x00` 回环校验全过，唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.935s，exit 0）与 `reboot`（0.016s，exit 0）均成功；等待开机后在 Windows 11 端核验 `UsbNcm` 以太网卡自动免驱识别、IP 互通与回返断连。
+
+
+### [2026-12-30 / Stage 6.13 里程碑：Windows 11 原生免驱识别 HakiOS CDC-NCM 以太网卡 + 600s 联机上网实测刷机] 变更与验证记录
+- 前轮验证（`flip-bl-chg-tfa74-ncm-150` 实机实锤）：
+  - Windows 11 设备管理器 → 网络适配器**一次原生免驱识别出 `HakiOS HakiOS phone`**（零黄色感叹号，直接命中系统内置 `usbncm.inf` / `UsbNcm.sys`）；
+  - 双扬声器（`spk: L(1/0xc74/0) R(1/0xc74/0) out=112701 do=270 stk=0`）、电池充电（`SOC=65% ext=1 st=1`）与回返无锁断连（`usb: quiesced`）全部正常。
+- 改动文件与范围：零内核编译，仅将 `loader_return_after` 由 `150` 延长至 **`600`**（10 分钟实测窗口），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-ncm-600.img`（`ksz=23712709 / 22.61 MB`）。
+- 实机结果：唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.953s，exit 0）与 `reboot`（0.015s，exit 0）均成功；等待约 25 秒上线后在 Windows 11 端实测 `HakiOS HakiOS phone` 以太网卡速率、ARP/IP 互通与 ICS 共享 WLAN 上网。
+
+
+### [2026-12-30 / Stage 6.14 修复 USB CDC-NCM EP1 单槽通知覆盖导致“网络电缆被拔出”的问题（flip-bl-chg-tfa74-ncm2-600）刷机] 变更与验证记录
+- 前轮诊断（`ncm-600` 跑满 667 秒零 panic 干净回返）：
+  - Windows `Get-NetAdapter` 显示 `HakiOS HakiOS phone` 的 `Status=Disconnected / LinkSpeed=0 bps / MediaConnectionState=Unknown`（网络电缆被拔出）；
+  - 根因定位：`mtk_usb.c` 中 `ep1_notify()` 仅为单槽缓冲区 `ep1_msg[16]`，`ep2_enable()` 连续调用 `ep1_report_link(true)` 与 `ep1_report_speed(480M, 480M)` 时，后者直接覆盖丢失了 `NETWORK_CONNECTION(1)`。
+- 改动文件与范围：
+  - 修改 `~/hakios-work/xnu-12377-hakios/bsd/dev/board/mtk_usb.c`：将 EP1 中断通知缓冲升级为 4 槽 FIFO 队列（`ep1_q[4][16]`），并在 `ep2_enable()` 中依次入队 `CONNECTION_SPEED_CHANGE (480 Mbps)` 与 `NETWORK_CONNECTION(1)`；
+  - 增量编译 `mach.development.bcm2837`（19,296,480 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-ncm2-600.img`（`ksz=23712663 / 22.61 MB`）。
+- 实机结果：唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.984s，exit 0）与 `reboot`（0.015s，exit 0）均成功；等待开机后在 Windows 11 端复核 `以太网` 状态切为 `Up / 480 Mbps` 并实测 Safari 联网。
+
+
+### [2026-12-30 / Stage 6.15 新增 IOKit HakiosEthernetStart 发布 IONetworkInterface 以唤醒 iOS configd 有线 DHCP（flip-bl-chg-tfa74-eth-600）刷机] 变更与验证记录
+- 前轮验证（`ncm2-600` 跑满 667 秒零 panic 干净回返）：
+  - EP1 4 槽 FIFO 修复立即生效，Windows 端 `以太网 (HakiOS HakiOS phone)` 红叉消失并切为 `Status=Up / MediaConnectionState=Connected / IP=192.168.137.1/24`，Windows 主动发出 37 个广播包（`28,715 B`），但手机端未发回包（`ReceivedBytes=0`）；
+  - 根因定位：`mtk_usb.c` 挂载 `en0` 时 `.wireless=false`，`net.c` 仅在 `wireless==true` 时调用 `HakiosWLANStart()` 发布 IOKit `IONetworkInterface`，导致 iOS 27.2 `SystemConfiguration` / `configd` 看不见 `en0`、不会拉起接口发起 DHCP。
+- 改动文件与范围：
+  - `iokit/Kernel/BoardWLAN.cpp`：新增 `HakiosEthernetStart()` 发布 `IOEthernetController` → `IONetworkInterface`（`IOInterfaceName="en0"`、`BSD Name="en0"`、`IOInterfaceType=6`、`IOPrimaryInterface=true`）；
+  - `bsd/dev/board/net.c`：在非无线分支调用 `HakiosEthernetStart()`；
+  - `bsd/dev/board/mtk_usb.c`：`ep2_enable()` 调整为先入队 `NETWORK_CONNECTION(1)` 再入队 `CONNECTION_SPEED_CHANGE (480M)`；
+  - 增量编译 `mach.development.bcm2837`（19,296,568 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-eth-600.img`（`ksz=23712867 / 22.61 MB`）。
+- 实机结果：唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（1.986s，exit 0）与 `reboot`（0.016s，exit 0）均成功；等待开机进桌面后核验 iOS 设置中出现以太网、Windows 端 `ReceivedBytes > 0` 及 Safari 联网。
+
+
+### [2026-12-30 / Stage 6.16 里程碑：USB CDC-NCM 有线网卡实锤拿通 DHCP (192.168.137.69) 与公网 DNS，恢复 EP1 顺序复测全通上网（flip-bl-chg-tfa74-net-600）刷机] 变更与验证记录
+- 前轮验证（`eth-600` 跑满 667 秒零 panic 干净回返）：
+  - **史诗级突破**：图 2 内核日志实锤 `en0` 已通过 Windows 11 ICS 成功完成 DHCP 握手拿到 **`192.168.137.69`**，并解析出真实公网 Apple IP（`17.157.64.79:443`、`17.23.96.10:443`），`akd[140]` 已向 `en0` 发出真实外网 TCP SYN，Safari 提示从“未连接互联网”变为“服务器停止响应”；
+  - 仅因 `eth-600` 临时颠倒了 EP1 顺序导致 Windows 侧状态回落至 `Disconnected`，本轮恢复已验证的 `SPEED_CHANGE → NETWORK_CONNECTION(1)` 顺序。
+- 改动文件与范围：
+  - `bsd/dev/board/mtk_usb.c`：`ep2_enable()` 恢复先 `ep1_report_speed(480000000u, 480000000u)` 后 `ep1_report_link(true)`；
+  - 增量编译 `mach.development.bcm2837`（19,296,568 B，零警告零错误），打包并全项校验 `<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-net-600.img`（`ksz=23712864 / 22.61 MB`）。
+- 实机结果：唯一设备 `<DEVICE_SERIAL>`（`current-slot: a`），`flash boot_a`（2.013s，exit 0）与 `reboot`（0.015s，exit 0）均成功；等待开机进桌面后实测 Safari 加载公网网页与 Windows 双向收发包/ping。
+
+
+### [2026-12-30 / Stage 6.16 史诗级里程碑：Redmi K50 真机 iOS 27.2 通过 Windows 11 原生免驱 USB CDC-NCM 网卡成功访问公网（Safari 加载百度实锤）！] 验证记录
+- 实机验证镜像：`<WORK_ROOT>/rubens-hakios-ios27-dsu-mali610-metal-flip-bl-chg-tfa74-net-600.img`
+- 实机验证结果：
+  - Windows 11 原生 `usbncm.inf` (`UsbNcm.sys`) 免驱识别 `HakiOS HakiOS phone`，EP1 4 槽 FIFO（`SPEED_CHANGE → NETWORK_CONNECTION(1)`）稳定保持 `Status: Up / Connected`；
+  - `HakiosEthernetStart()` 在 IOKit 发布 `IOEthernetController → IONetworkInterface (en0)`，iOS 27.2 `configd` 自动通过 Windows ICS 获取 `192.168.137.x` IP 与 DNS；
+  - **真机 Safari 成功加载 `www.baidu.com` 页面**（图片/布局完整显示；网页中文文字显示 `[?]` 方块系精简版 `system27.apfs` 未包含 `PingFang.ttc` 中文字体所致）；
+  - 手机已正常回返至 `fastboot`。

@@ -25,7 +25,7 @@
 | 2K AMOLED 显示同步 | 已打通 | 修复 Mali fence / D-Cache / `fbReading` / `fb_inuse` / `SwapWait`；实现 **MT6895 双管线 `OVL1_2L` 双缓冲翻页 + 异步 TE 提交线程（`mtk_flip=1`）**，`in the driver` 由 `14.82 ms` 降至 **`1.76–2.44 ms`**（提速 6.9×），`pre_idle=0 us`，桌面滑动峰值 **`38.1 FPS`**，零撕裂零闪烁，回返无锁归位 Buffer A |
 | AMOLED 硬件背光与息屏 | 已打通 | 反汇编原厂 `lk.img` 实锤三星 E4 `l11a` 面板采用 **MIPI DCS `0x51` LP Long Write (`0x02`) + 11-bit (`0..2047`)**；内核接入 `BL_DCS`（`backlight=2 bl_hs=0`，保持 `bb=0` 零软拷贝损耗），用户态升级 `libhakios-brightness.dylib`（`arm64e`）；控制中心/设置亮度滑条实时平滑调光，电源键实现真正 AMOLED 息屏与唤醒 |
 | 电池电量与充电监控 | 已打通 | MT6895 8-bit `DATA_PORT` SMBus I2C 只读轮询 `BQ28Z610 (i2c-7 0x55)` 9 项参数与 `MT6375 (i2c-5 0x34)` 充电状态，经 `HakiosBattery (IOPMPowerSource)` 上报；实测电量、电压、电流、温度、循环与满充容量精准吻合真机，拔插充电线 0.3 秒实时响应 |
-| USB MTU3 设备枚举 | 已打通 | 移植 MT6895 USB MTU3 CDC-ECM 驱动（`usb=2`，4 组 MMIO 基址与 `rubens.dts` 完全吻合）及无锁超时 `quiesce`；Windows 托盘成功枚举 `HakiOS phone`，回返干净断连并无缝交还 fastboot |
+| USB CDC-NCM 有线联网 | 已打通 | 移植 MT6895 USB MTU3 驱动并新增 **Windows 11 原生免驱 CDC-NCM (`usb=3`, NTB-16 双向封解包 + EP1 4 槽 FIFO 通知队列)** 与 IOKit `HakiosEthernetStart()`（`IOEthernetController → IONetworkInterface`）；Windows 11 `usbncm.inf` 零驱动识别 `HakiOS HakiOS phone`，配合 ICS 共享 WLAN 后 iOS 27.2 自动 DHCP 获 `192.168.137.x`，**Safari 成功访问公网**，回返无锁断连无缝交还 fastboot |
 | 双立体声扬声器出声 | 已打通 | 移植 MT6895 AFE DL1 32 KB Audio SRAM DMA（`SMC 0xc2000517`，全对齐 32-bit MMIO 读写避开 `dc zva` 异常）+ I2S3（`GPIO21/22/24 mode 1`）+ **双 NXP/Goodix TFA9874 (`REV=0x0c74`, `i2c-6 0x34/0x35`)** CoreAudio Sink 驱动（`sound=1`，含 `REV` 安全门卫与 `-12 dB` 上限）；真机铃声与锁屏音正常出声 |
 | 触控与按键 | 已打通 | MT6895 FocalTech 触控（含加锁 PMIF 桥接）与物理按键正常 |
 
@@ -46,7 +46,7 @@
 │       ├── bsd/dev/board/mtk_fts.c
 │       ├── bsd/dev/board/mtk_mali_probe.c
 │       ├── bsd/dev/board/hakios.mali610.c
-│       ├── bsd/dev/board/mtk_usb.c     # MT6895 USB MTU3 CDC-ECM 驱动与无锁断连
+│       ├── bsd/dev/board/mtk_usb.c     # MT6895 USB MTU3 CDC-ECM/NCM (usb=2/3) 驱动与无锁断连
 │       ├── bsd/dev/board/mtk_speaker.c # MT6895 AFE DL1 SRAM + I2S3 + 双 TFA9874 (0x0c74) CoreAudio 驱动
 │       └── iokit/Kernel/hakios.mali610.cpp
 ├── patches/
@@ -78,6 +78,7 @@
    - 原生硬件背光与息屏（`backlight=2 bl_hs=0`）：禁用 `HAKIOS_BACKLIGHT_SOFT` 18.4 MB 离屏拷贝，改用 MIPI DCS `0x51` LP Long Write (`0x02`) + 11-bit (`0..2047`) 直接调光；配套 `patches/userland/inject_brightness.c`（`arm64e` + `ldid -S`）拦截 `CBBrightnessControlAvailable -> YES`、`CFDictionary` 与 `BKDisplayBrightnessController`，打通亮度滑条与真正 AMOLED 息屏。
 5. **电池电量、USB MTU3 与双 TFA9874 (`0x0c74`) 扬声器排坑要点**：
    - 电池/充电（`battery=1`）：电脑 USB 500 mA 下满血整机净电流为负，`BQ28Z610` 恒报 `DSG=1`，须以 `MT6375 (i2c-5 0x34)` 的 `0x34/0xe0` 作为外接电源与充电状态主判据。
+   - USB CDC-NCM 有线联网（`usb=3`）：Windows 11 原生内置 `usbncm.inf`（不含 `usbecm.inf`），须使用 IAD + 94 字节 NCM 描述符 + NTB-16 双向封解包，且 EP1 中断通知须用多槽 FIFO 按 **`CONNECTION_SPEED_CHANGE → NETWORK_CONNECTION(1)`** 顺序完整送达才能消除“网络电缆被拔出”；同时须通过 `HakiosEthernetStart()` 在 IOKit 发布 `IOEthernetController → IONetworkInterface (en0)`，iOS `configd` 才会自动拉起 `en0` 跑 DHCP 联网。
    - 双 TFA9874 扬声器（`sound=1`）：Redmi K50 板载芯片 `REV=0x0c74`（TFA9874，非 TFA9873 `0x0b73`），须按 `tfa9874_specific (0x0c74)` 与 `tfa9874_tfafieldnames.h` 配置（先 `TDME=0`、`REFCKSEL=0`，写完 TDM 几何与槽位后再 `TDME=1`，状态查 `0x11`）；同时必须将 `GPIO21/22/24` 切至 `mode 1` (`I2S3`)，且对 `ml_io_map_wcomb` 映射的 Audio SRAM 禁用 `bzero`/`memcpy`（改用 32-bit 对齐 `volatile` 访存，规避 ARM64 设备内存 `dc zva` 对齐异常）。
    - 关抢占 `quiesce` 铁律：`loader_return()` 处于关抢占上下文，所有显示归位、背光恢复、USB 断连与扬声器静音必须纯寄存器无锁忙等并设超时上限。
 6. **MT6895 硬件三件套安全提频**：
